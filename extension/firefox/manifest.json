@@ -1,8 +1,18 @@
+
 {
   "manifest_version": 2,
   "name": "Pokémon Showdown Randbats Tooltip",
   "description": "Enhanced tooltip functionality for Pokémon Showdown Random Battle formats.",
   "version": "1.6.1",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "randbats-instacalc@localfork.pkmn",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
   "icons": {
     "16": "/16x16.png",
     "32": "/32x32.png",
@@ -14,20 +24,23 @@
     "page": "options.html",
     "open_in_tab": false
   },
-  "web_accessible_resources": ["/index.js", "/instacalc.js", "/data.js", "/calc.js", "/typechart.js"],
+  "web_accessible_resources": [
+    "/index.js",
+    "/instacalc.js",
+    "/data.js",
+    "/calc.js",
+    "/typechart.js"
+  ],
   "content_scripts": [
     {
-      "matches": ["*://*.pokemonshowdown.com/*", "*://*.psim.us/*"],
+      "matches": [
+        "*://*.pokemonshowdown.com/*",
+        "*://*.psim.us/*"
+      ],
+      "exclude_matches": [
+        "*://calc.pokemonshowdown.com/*"
+      ],
       "js": ["/shim.js"]
     }
-  ],
-  "browser_specific_settings": {
-    "gecko": {
-      "id": "randbats-instacalc@localfork.pkmn",
-      "strict_min_version": "140.0",
-      "data_collection_permissions": {
-        "required": ["none"]
-      }
-    }
-  }
+  ]
 }
