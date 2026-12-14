@@ -55,6 +55,84 @@ if (TOOLTIP) {
     })(format);
   }
 
+  // The format being displayed (set by the tooltip below); used to find the data of a Pokémon a Transform copied
+  var currentFormat = '';
+
+  // Transform (Ditto, Imposter): a transformed Pokémon has the TARGET's Atk / Def / SpA / SpD / Spe (everything but
+  // HP), at the target's level. If the target is one of MY Pokémon those stats are known exactly (battle.myPokemon).
+  // Returns { species, level, data, exact } describing where to take the stats from, or null if not transformed.
+  function getCopiedStats(clientPokemon, gen) {
+    var transform = clientPokemon.volatiles && clientPokemon.volatiles['transform'];
+    var target = transform && transform[1];
+    if (!target) return null;
+    var species = Dex.forGen(gen).species.get(target.getSpeciesForme ? target.getSpeciesForme() : target.speciesForme);
+    if (!species || species.exists === false || !species.baseStats) return null;
+
+    var copied = { species: species, level: target.level, data: {}, exact: null };
+    var battle = clientPokemon.side && clientPokemon.side.battle;
+    var own = battle && findMyServerPokemon(battle, target);
+    if (own && own.stats) copied.exact = own.stats;
+
+    var byLevel = DATA[currentFormat] && DATA[currentFormat][species.baseSpecies === 'Zoroark' ? 0 : target.level];
+    if (byLevel) {
+      var id = toID(species.forme === 'Gmax' ? species.baseSpecies : species.battleOnly || species.name);
+      var sets = byLevel[id] || byLevel[toID(species.baseSpecies)];
+      if (sets && sets.length) copied.data = sets[0];
+    }
+    return copied;
+  }
+
+  // Constructed formats: for a Pokémon whose stats it doesn't know, the client prints Speed as a range
+  // "min–ev0–ev252–max (before external modifiers)" and never applies stat stages, paralysis, Tailwind,
+  // revealed items... This adds the same range after those modifiers, in the client's own style
+  // (changed values green or red). Returns the new tooltip HTML, or null if there is nothing to add.
+  function addModifiedSpeedRange(tooltips, clientPokemon, serverPokemon, original) {
+    if (!clientPokemon || typeof tooltips.getSpeedRange !== 'function') return null;
+    var transformed = clientPokemon.volatiles && clientPokemon.volatiles['transform'];
+    if (serverPokemon && !transformed) return null; // the client shows exact stats for those
+    var battle = tooltips.battle;
+    var gen = battle.gen || 9;
+
+    var range;
+    try {
+      range = tooltips.getSpeedRange(clientPokemon);
+    } catch (e) {
+      return null;
+    }
+    if (!range) return null;
+
+    var keys = ['min', 'ev0', 'ev252', 'max'];
+    var modified = {};
+    var changed = false;
+    keys.forEach(function (key) {
+      var effective = getEffectiveSpeed(clientPokemon, range[key], null, gen);
+      modified[key] = effective ? effective.value : range[key];
+      if (modified[key] !== range[key]) changed = true;
+    });
+    if (!changed) return null;
+
+    var num = function (key) {
+      if (modified[key] === range[key]) return '' + modified[key];
+      return '<strong class="' + (modified[key] < range[key] ? 'stat-lowered' : 'stat-boosted') + '">' + modified[key] + '</strong>';
+    };
+    var letsgo = /let.?s go/i.test(battle.tier || '');
+    var text;
+    if (gen < 3 || clientPokemon.nature) {
+      text = num('min') + ' to ' + num('max');
+    } else if (letsgo) {
+      text = num('min') + '<small class="gray">&ndash;' + num('ev0') + '&ndash;</small>' + num('max');
+    } else {
+      text = num('min') + '<small class="gray">&ndash;' + num('ev0') + '&ndash;' + num('ev252') + '&ndash;</small>' + num('max');
+    }
+    var block = '<p><small>(After stat modifiers:)</small></p><p><small>Spe</small> ' + text + '</p>';
+
+    // Right after the client's own Speed paragraph; otherwise at the end of the tooltip
+    var speed = /<p><small>Spe<\/small>[\s\S]*?<\/p>/.exec(original);
+    if (speed) return original.slice(0, speed.index + speed[0].length) + block + original.slice(speed.index + speed[0].length);
+    var end = /<\/div>\s*<\/div>\s*$/.exec(original);
+    return end ? original.slice(0, end.index) + block + original.slice(end.index) : original + block;
+  }
+
   // Battles in which we have seen that the user is a PLAYER. The client only has "server data" for the
   // player's own Pokémon (battle.myPokemon, replaced with every request), and that data is briefly missing
   // when the client rewinds or replays the battle. Without it, the player's own Pokémon would look like an
@@ -103,13 +181,20 @@ if (TOOLTIP) {
     }
     var original = TOOLTIP.call(this, clientPokemon, serverPokemon, isActive, illusionIndex);
     if (PLAYER_BATTLES && (serverPokemon || this.battle.myPokemon)) PLAYER_BATTLES.add(this.battle);
-    if (!clientPokemon || serverPokemon) return original;
+    if (!clientPokemon) return original;
+    // Server data means one of MY Pokémon, which the client already shows exactly. Except when it is transformed:
+    // the client then shows a Speed range for it too (so constructed formats can still add the modifiers).
+    if (serverPokemon && !(clientPokemon.volatiles && clientPokemon.volatiles['transform'])) return original;
+    var format = toID(this.battle.tier);
+    if (!format || !format.includes('random')) {
+      // Constructed formats: the client prints the opposing Pokémon's Speed as a range "before external modifiers".
+      // Add the same range after the stat stages, status, Tailwind and revealed items / abilities we can see.
+      return addModifiedSpeedRange(this, clientPokemon, serverPokemon, original) ||
+        notEnhanced(original, 'not a random battle (' + this.battle.tier + ')');
+    }
     if (PLAYER_BATTLES && PLAYER_BATTLES.has(this.battle) && clientPokemon.side === this.battle.mySide) {
       return notEnhanced(original, 'your own Pokémon');
     }
-
-    var format = toID(this.battle.tier);
-    if (!format || !format.includes('random')) return notEnhanced(original, 'not a random battle (' + this.battle.tier + ')');
 
     var gen = Number(format.charAt(3));
     var letsgo = format.includes('letsgo');
@@ -117,7 +202,7 @@ if (TOOLTIP) {
     var gameType = this.battle.gameType;
 
     var species = Dex.forGen(gen).species.get(
-      clientPokemon.volatiles.formechange
+      clientPokemon.volatiles.formechange && !clientPokemon.volatiles.transform
       ? clientPokemon.volatiles.formechange[1]
       : clientPokemon.speciesForme);
     if (!species) return notEnhanced(original, 'unknown species ' + clientPokemon.speciesForme);
@@ -130,6 +215,7 @@ if (TOOLTIP) {
       format = format.slice(0, -5);
     }
     if (!DATA[format]) return notEnhanced(original, 'no randbats data loaded for ' + format);
+    currentFormat = format;
 
     var data = DATA[format][species.baseSpecies === 'Zoroark' ? 0 : clientPokemon.level];
     if (!data) return notEnhanced(original, 'no data for level ' + clientPokemon.level + ' in ' + format);
@@ -366,17 +452,23 @@ if (TOOLTIP) {
   }
 
   function displayStats(gen, letsgo, champions, species, data, level, noHP, clientPokemon) {
+    // A transformed Pokémon (Ditto) has the stats of the Pokémon it copied, not its own
+    var copied = clientPokemon ? getCopiedStats(clientPokemon, gen) : null;
+    var statSpecies = copied ? copied.species : species;
+    var statData = copied ? copied.data : data;
+    var statLevel = copied ? copied.level : level;
     var stats = {};
-    for (var stat in species.baseStats) {
+    for (var stat in statSpecies.baseStats) {
       stats[stat] = calcStat(
         gen,
         stat,
-        species.baseStats[stat],
-        'ivs' in data && stat in data.ivs ? data.ivs[stat] : (gen < 3 ? 30 : 31),
-        'evs' in data && stat in data.evs ? data.evs[stat] : (gen < 3 ? 255 : letsgo ? 0 : champions ? 11 : 85),
-        level,
+        statSpecies.baseStats[stat],
+        'ivs' in statData && stat in statData.ivs ? statData.ivs[stat] : (gen < 3 ? 30 : 31),
+        'evs' in statData && stat in statData.evs ? statData.evs[stat] : (gen < 3 ? 255 : letsgo ? 0 : champions ? 11 : 85),
+        statLevel,
         letsgo,
         champions);
+      if (copied && copied.exact && copied.exact[stat] !== undefined) stats[stat] = copied.exact[stat];
     }
 
     // The Pokémon's CURRENT stats, after what we can actually see: stat stages, the Rock-in-sandstorm
@@ -432,7 +524,7 @@ if (TOOLTIP) {
       var line = '<p>';
       for (var statName of Dex.statNamesExceptHP) {
         if (gen === 1 && statName === 'spd') continue;
-        var known = gen === 1 || (gen === 2 && noHP) ||
+        var known = (copied && copied.exact) || gen === 1 || (gen === 2 && noHP) ||
           ('ivs' in data && statName in data.ivs) || ('evs' in data && statName in data.evs);
         var statLabel = gen === 1 && statName === 'spa' ? 'spc' : statName;
         line += statName === 'atk' ? '<small>' : '<small> / ';
@@ -467,6 +559,8 @@ if (TOOLTIP) {
     outer: for (var role of all) {
       if (clientPokemon.terastallized && !role[1].teraTypes[clientPokemon.terastallized]) continue;
       for (var moveslot of clientPokemon.moveTrack) {
+        // Moves a transformed Pokémon copied from its target are marked with a leading '*': they say nothing about its own set
+        if (String(moveslot[0]).charAt(0) === '*') continue;
         if (!role[1].moves[moveslot[0]] &&
             (moveslot[0] !== 'Hidden Power' || !hasHiddenPower(role[1].moves))) {
           continue outer;

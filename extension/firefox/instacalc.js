@@ -453,6 +453,39 @@
     return { name: calcGen.species.get(toID(species.baseSpecies)) ? species.baseSpecies : 'Pikachu', overrides: overrides };
   }
 
+  // The stat a Pokémon with this base stat has at this level (neutral nature), as the games compute it
+  function statAt(base, iv, ev, level) {
+    return Math.floor((2 * base + iv + Math.floor(ev / 4)) * level / 100) + 5;
+  }
+
+  // The base stat that gives `target` at `level`. A transformed Pokémon keeps its OWN level but takes the stats
+  // of the Pokémon it copied, and the calc can only compute stats from base stats, so this finds the base stat
+  // that reproduces the copied value at that level.
+  function solveBaseStat(target, iv, ev, level) {
+    var lo = 0;
+    var hi = 1000;
+    while (hi - lo > 0.01) {
+      var mid = (lo + hi) / 2;
+      if (statAt(mid, iv, ev, level) < target) lo = mid; else hi = mid;
+    }
+    return Math.abs(statAt(lo, iv, ev, level) - target) < Math.abs(statAt(hi, iv, ev, level) - target) ? lo : hi;
+  }
+
+  // The stats a transformed Pokémon copied (Atk, Def, SpA, SpD, Spe), worked out the way the target's own stats
+  // would be (its species, level and randbats spread). Returns { atk, def, spa, spd, spe, species } or null.
+  function getCopiedCalcStats(info, calcGen, clientPokemon) {
+    var transform = clientPokemon.volatiles && clientPokemon.volatiles['transform'];
+    var target = transform && transform[1];
+    if (!target || info.gen < 3) return null; // (the stat formula of gens 1-2 is different)
+    var baseSpecies = Dex.species.get(target.speciesForme);
+    var species = baseSpecies && getBattleSpecies(info, target, baseSpecies);
+    if (!species) return null;
+    var set = getSetData(info, baseSpecies, target.level) || [{ level: target.level }];
+    var raw = makePokemon(info, calcGen, { species: species, set: set }).rawStats;
+    if (!raw) return null;
+    return { atk: raw.atk, def: raw.def, spa: raw.spa, spd: raw.spd, spe: raw.spe, species: species };
+  }
+
   // The calc throws on an item it has no data for (it looks every item up while working out Knock Off), and it
   // is older than the game: the Champions Mega Stones, for example, are missing. A Mega Stone can't be knocked
   // off and does nothing else we model, so it becomes "no item"; any other unknown item becomes a plain
@@ -469,6 +502,15 @@
     var overrides = calcSpecies.overrides ? Object.assign({}, calcSpecies.overrides) : {};
     // Typing that differs from the species' own (Transform, Soak, Burn Up...)
     if (p.types) overrides.types = p.types;
+    // Transform: the target's stats at MY level, with my own HP
+    if (p.copiedStats && info.gen >= 3) {
+      var level = p.set[0].level || p.level;
+      var copiedBase = { hp: p.hpBase };
+      ['atk', 'def', 'spa', 'spd', 'spe'].forEach(function (stat) {
+        copiedBase[stat] = solveBaseStat(p.copiedStats[stat], stats.ivs[stat], stats.evs[stat], level);
+      });
+      overrides.baseStats = Object.assign({}, overrides.baseStats, copiedBase);
+    }
     var mon = new calc.Pokemon(calcGen, calcSpecies.name, {
       item: getCalcItem(calcGen, p.item, p.species),
       ability: p.ability,
@@ -844,22 +886,35 @@
         var dataMe = getSetData(info, speciesMe, me.level);
         if (!dataMe) return skip(original, 'no randbats data for my Pokémon');
 
+        var attacker = {
+          species: speciesMe,
+          set: dataMe,
+          item: BattleItems[toID(serverPokemon.item)]?.name,
+          ability: getOwnAbility(info, me, serverPokemon),
+          boosts: clientPokemon && clientPokemon.boosts,
+          teraType: getTeraType(clientPokemon && clientPokemon.terastallized, me.terastallized, serverPokemon.terastallized),
+          status: getCalcStatus(me),
+          hpFraction: getHpFraction(me),
+          level: me.level,
+          alliesFainted: getFaintedCount(battle.mySide),
+          charged: !!(me.volatiles && me.volatiles['charge']),
+          stockpile: getStockpileLayers(me)
+        };
+        // My Pokémon is transformed (Ditto): it has the target's typing, weight and stats, but its own level and HP
+        var copied = me.volatiles && me.volatiles['transform'] ? getCopiedCalcStats(info, calc.Generations.get(info.gen), me) : null;
+        if (copied) {
+          attacker.species = copied.species;
+          attacker.copiedStats = copied;
+          attacker.hpBase = speciesMe.baseStats.hp;
+          attacker.types = getTypeOverride(me);
+        } else if (me.volatiles && me.volatiles['transform']) {
+          attacker.species = getBattleSpecies(info, me, speciesMe);
+          attacker.types = getTypeOverride(me);
+        }
+
         var calculated = calcMoveWithAlternatives(
           battle, info,
-          {
-            species: speciesMe,
-            set: dataMe,
-            item: BattleItems[toID(serverPokemon.item)]?.name,
-            ability: getOwnAbility(info, me, serverPokemon),
-            boosts: clientPokemon && clientPokemon.boosts,
-            teraType: getTeraType(clientPokemon && clientPokemon.terastallized, me.terastallized, serverPokemon.terastallized),
-            status: getCalcStatus(me),
-            hpFraction: getHpFraction(me),
-            level: me.level,
-            alliesFainted: getFaintedCount(battle.mySide),
-            charged: !!(me.volatiles && me.volatiles['charge']),
-            stockpile: getStockpileLayers(me)
-          },
+          attacker,
           buildDefender(info, battle, enemy, speciesEnemy, dataEnemy),
           clientMove.name
         );
@@ -887,6 +942,7 @@
         buf += '</div>';
         return buf;
       } catch (e) {
+        console.debug('[randbats] damage calc failed for ' + (clientMove && clientMove.name) + ': ' + (e && e.message));
         console.debug(e);
         return original;
       }
@@ -971,6 +1027,7 @@
                 text = '&mdash;';
               }
             } catch (e) {
+              console.debug('[randbats] damage calc failed for ' + move.name + ': ' + (e && e.message));
               console.debug(e);
             }
           }
@@ -999,6 +1056,7 @@
         if (end) return original.slice(0, end.index) + block + original.slice(end.index);
         return original + block;
       } catch (e) {
+        console.debug('[randbats] damage calc failed for the benched tooltip: ' + (e && e.message));
         console.debug(e);
         return original;
       }
